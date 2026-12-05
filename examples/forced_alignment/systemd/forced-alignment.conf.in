@@ -1,0 +1,7 @@
+[Unit]
+Wants=qwen-tts-aligner.service
+After=qwen-tts-aligner.service
+
+[Service]
+Environment=PYTHONPATH=@QWEN_TTS_SRC@
+Environment=QWEN_ALIGNER_SOCKET=/run/qwen-tts-aligner/align.sock

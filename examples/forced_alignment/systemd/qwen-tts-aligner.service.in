@@ -1,0 +1,19 @@
+[Unit]
+Description=Qwen3 forced alignment for the local TTS WebUI
+PartOf=qwen-tts.service
+
+[Service]
+Type=simple
+User=@TTS_USER@
+WorkingDirectory=@QWEN_TTS_SRC@/qwen_tts/cli
+Environment=QWEN_ALIGNER_MODEL=@ALIGNER_HOME@/model
+Environment=HF_HUB_OFFLINE=1
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=OMP_NUM_THREADS=6
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=TOKENIZERS_PARALLELISM=false
+RuntimeDirectory=qwen-tts-aligner
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=@ALIGNER_HOME@/venv/bin/python -m uvicorn alignment_worker:app --uds /run/qwen-tts-aligner/align.sock --no-access-log
+Restart=on-failure

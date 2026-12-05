@@ -252,6 +252,10 @@ def _detect_model_kind(ckpt: str, tts: Qwen3TTSModel) -> str:
 
 
 def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]) -> gr.Blocks:
+    timeline_enabled = bool(os.environ.get("QWEN_ALIGNER_SOCKET"))
+    if timeline_enabled:
+        from . import timeline_ui
+
     model_kind = _detect_model_kind(ckpt, tts)
 
     supported_langs_raw = None
@@ -449,6 +453,9 @@ def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]
                         outputs=[audio_out, err],
                     )
 
+                    if timeline_enabled:
+                        timeline_ui.bind_export(audio_out, text_in, lang_in)
+
                 with gr.Tab("Save / Load Voice (保存/加载克隆音色)"):
                     with gr.Row():
                         with gr.Column(scale=2):
@@ -580,6 +587,11 @@ Upload a previously saved voice file, then synthesize new text.
 
                     save_btn.click(save_prompt, inputs=[ref_audio_s, ref_text_s, xvec_only_s], outputs=[prompt_file_out, err2])
                     gen_btn2.click(load_prompt_and_gen, inputs=[prompt_file_in, text_in2, lang_in2], outputs=[audio_out2, err2])
+                    if timeline_enabled:
+                        timeline_ui.bind_export(audio_out2, text_in2, lang_in2)
+
+                if timeline_enabled:
+                    timeline_ui.standalone()
 
         gr.Markdown(
             """
