@@ -252,7 +252,7 @@ def _detect_model_kind(ckpt: str, tts: Qwen3TTSModel) -> str:
 
 
 def build_demo(tts: Qwen3TTSModel, ckpt: str, gen_kwargs_default: Dict[str, Any]) -> gr.Blocks:
-    timeline_enabled = bool(os.environ.get("QWEN_ALIGNER_SOCKET"))
+    timeline_enabled = bool(os.environ.get("QWEN_ALIGNER_SOCKET") or os.environ.get("QWEN_ALIGNER_URL"))
     if timeline_enabled:
         from . import timeline_ui
 

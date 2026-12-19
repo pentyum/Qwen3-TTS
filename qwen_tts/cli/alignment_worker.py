@@ -1,4 +1,4 @@
-"""CPU forced alignment worker, served on a private Unix socket."""
+"""CPU forced alignment worker, served on a private Unix socket on Linux (systemd) or on 127.0.0.1 TCP on Windows."""
 import math
 import os
 import re

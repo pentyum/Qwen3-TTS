@@ -39,9 +39,16 @@ def bind_export(audio, text, language, *, api_name=None):
             stream = io.BytesIO()
             sf.write(stream, samples, sr, format="WAV", subtype="PCM_16")
             stream.seek(0)
-        with stream, httpx.Client(transport=httpx.HTTPTransport(uds=os.environ["QWEN_ALIGNER_SOCKET"]),
-                                 timeout=300) as client:
-            result = client.post("http://localhost/align", files={"audio": ("speech.wav", stream, "audio/wav")},
+        # Linux/systemd 走 Unix socket（QWEN_ALIGNER_SOCKET）；Windows 等无 systemd 环境走本机 TCP（QWEN_ALIGNER_URL）
+        url = os.environ.get("QWEN_ALIGNER_URL")
+        if url:
+            transport = httpx.HTTPTransport()
+            endpoint = url.rstrip("/") + "/align"
+        else:
+            transport = httpx.HTTPTransport(uds=os.environ["QWEN_ALIGNER_SOCKET"])
+            endpoint = "http://localhost/align"
+        with stream, httpx.Client(transport=transport, timeout=300) as client:
+            result = client.post(endpoint, files={"audio": ("speech.wav", stream, "audio/wav")},
                                  data={"text": transcript, "language": lang})
         if not result.is_success:
             raise gr.Error(result.json()["detail"] if result.status_code == 422 else "对齐服务出错，请查看服务日志")
