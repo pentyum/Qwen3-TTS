@@ -42,3 +42,28 @@ render_unit forced-alignment.conf | sudo tee /etc/systemd/system/qwen-tts.servic
 sudo systemctl daemon-reload
 sudo systemctl restart qwen-tts.service
 ```
+
+## Windows 本地运行（TCP 模式）
+
+Windows 没有 systemd 与 Unix socket，对齐服务改为监听本机 TCP 端口，由 `QWEN_ALIGNER_URL` 告诉 Gradio 地址。
+`qwen-asr==0.0.6` 可以直接装在 Qwen3-TTS 所在环境：其元数据要求 `transformers==4.57.6`，与 WebUI 锁定的 `4.57.3` 同环境时保留 `4.57.3` 实测也能正常对齐，不必单独建 venv。
+
+```powershell
+# 1. 安装对齐依赖与模型（模型只需 *.json / *.txt / *.safetensors，可用 Hugging Face 或镜像下载）
+pip install qwen-asr==0.0.6
+huggingface-cli download Qwen/Qwen3-ForcedAligner-0.6B --revision c7cbfc2048c462b0d63a45797104fc9db3ad62b7 `
+  --local-dir D:\models\Qwen3-ForcedAligner-0.6B --include "*.json" "*.txt" "*.safetensors"
+
+# 2. 终端 A：CPU 对齐服务（模型首次请求时加载）
+$env:QWEN_ALIGNER_MODEL = "D:\models\Qwen3-ForcedAligner-0.6B"
+$env:CUDA_VISIBLE_DEVICES = ""   # 只用 CPU，不占 WebUI 的显存
+cd <仓库路径>\qwen_tts\cli
+python -m uvicorn alignment_worker:app --host 127.0.0.1 --port 7861 --no-access-log
+
+# 3. 终端 B：WebUI（设置 QWEN_ALIGNER_URL 后加载时间轴 / 分句字幕控件）
+$env:QWEN_ALIGNER_URL = "http://127.0.0.1:7861"
+qwen-tts-demo Qwen/Qwen3-TTS-12Hz-1.7B-Base --device cuda:0 --no-flash-attn   # Windows 没有 flash-attn
+```
+
+设置 `QWEN_ALIGNER_URL` 时，`timeline_ui.py` 直接向 `<QWEN_ALIGNER_URL>/align` 发请求，不使用 Unix socket；
+未设置时仍按上文 `QWEN_ALIGNER_SOCKET` 的方式工作。对齐服务不做鉴权，`QWEN_ALIGNER_URL` 与 `--host` 都只应使用本机回环地址。
