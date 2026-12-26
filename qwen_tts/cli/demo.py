@@ -18,6 +18,7 @@ A gradio demo for Qwen3 TTS models.
 """
 
 import argparse
+import json
 import os
 import tempfile
 from dataclasses import asdict
@@ -25,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import gradio as gr
 import numpy as np
+import soundfile as sf
 import torch
 
 from .. import Qwen3TTSModel, VoiceClonePromptItem
@@ -241,6 +243,121 @@ def _audio_to_tuple(audio: Any) -> Optional[Tuple[np.ndarray, int]]:
 def _wav_to_gradio_audio(wav: np.ndarray, sr: int) -> Tuple[int, np.ndarray]:
     wav = np.asarray(wav, dtype=np.float32)
     return sr, wav
+
+
+def _load_prompt_items(file_obj) -> List[VoiceClonePromptItem]:
+    path = getattr(file_obj, "name", None) or getattr(file_obj, "path", None) or str(file_obj)
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict) or "items" not in payload:
+        raise ValueError("Invalid file format (文件格式不正确).")
+    items_raw = payload["items"]
+    if not isinstance(items_raw, list) or len(items_raw) == 0:
+        raise ValueError("Empty voice items (音色为空).")
+    items: List[VoiceClonePromptItem] = []
+    for d in items_raw:
+        if not isinstance(d, dict):
+            raise ValueError("Invalid item format in file (文件内部格式错误).")
+        ref_code = d.get("ref_code", None)
+        if ref_code is not None and not torch.is_tensor(ref_code):
+            ref_code = torch.tensor(ref_code)
+        ref_spk = d.get("ref_spk_embedding", None)
+        if ref_spk is None:
+            raise ValueError("Missing ref_spk_embedding (缺少说话人向量).")
+        if not torch.is_tensor(ref_spk):
+            ref_spk = torch.tensor(ref_spk)
+        items.append(
+            VoiceClonePromptItem(
+                ref_code=ref_code,
+                ref_spk_embedding=ref_spk,
+                x_vector_only_mode=bool(d.get("x_vector_only_mode", False)),
+                icl_mode=bool(d.get("icl_mode", not bool(d.get("x_vector_only_mode", False)))),
+                ref_text=d.get("ref_text", None),
+            )
+        )
+    return items
+
+
+def _estimate_seconds(text: str, language: str) -> float:
+    return len(text) / 14.0 if str(language).lower().startswith("en") else len(text) / 4.5
+
+
+def _auto_batch_size(max_est_sec: float, device: Any) -> int:
+    if not torch.cuda.is_available():
+        return 1
+    try:
+        dev = torch.device(device) if device is not None else torch.device("cuda:0")
+        if dev.type != "cuda":
+            return 1
+        free_bytes, _ = torch.cuda.mem_get_info(dev)
+        free_gb = free_bytes / (1024 ** 3)
+    except Exception:
+        free_gb = 4.0
+    usable_gb = max(1.0, free_gb - 1.5)
+    per_item_gb = 0.28 + 0.009 * max_est_sec
+    vram_cap = max(1, int(usable_gb / per_item_gb))
+    if max_est_sec <= 40.0:
+        return min(8, vram_cap)
+    return min(6, vram_cap)
+
+
+def _group_batch_entries(entries: List[Dict[str, Any]], device: Any) -> List[List[Dict[str, Any]]]:
+    ordered = sorted(entries, key=lambda e: e["est_sec"])
+    groups: List[List[Dict[str, Any]]] = []
+    i = 0
+    n = len(ordered)
+    while i < n:
+        bs = _auto_batch_size(ordered[i]["est_sec"], device)
+        end = min(n, i + bs)
+        bs_actual = _auto_batch_size(ordered[end - 1]["est_sec"], device)
+        end = min(n, i + max(1, bs_actual))
+        first_est = max(2.0, ordered[i]["est_sec"])
+        while end - i > 1 and ordered[end - 1]["est_sec"] > first_est * 2.2:
+            end -= 1
+        groups.append(ordered[i:end])
+        i = end
+    return groups
+
+
+def _generate_batch_safe(
+    tts: Qwen3TTSModel,
+    batch: List[Dict[str, Any]],
+    kwargs: Dict[str, Any],
+) -> List[Tuple[Dict[str, Any], np.ndarray, int]]:
+    texts = [e["text"] for e in batch]
+    languages = [e["language"] for e in batch]
+    prompts = [e["prompt"] for e in batch]
+    try:
+        with torch.inference_mode():
+            wavs, sr = tts.generate_voice_clone(
+                text=texts,
+                language=languages,
+                voice_clone_prompt=prompts,
+                **kwargs,
+            )
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        if len(batch) == 1:
+            raise
+        mid = len(batch) // 2
+        return _generate_batch_safe(tts, batch[:mid], kwargs) + _generate_batch_safe(tts, batch[mid:], kwargs)
+
+    results: List[Tuple[Dict[str, Any], np.ndarray, int]] = []
+    for entry, wav in zip(batch, wavs):
+        arr = _normalize_audio(wav)
+        dur = len(arr) / float(sr) if sr > 0 else 0.0
+        max_ok = max(25.0, entry["est_sec"] * 3.8)
+        if dur < 0.15 or dur > max_ok or not np.all(np.isfinite(arr)):
+            with torch.inference_mode():
+                w2, sr2 = tts.generate_voice_clone(
+                    text=[entry["text"]],
+                    language=[entry["language"]],
+                    voice_clone_prompt=[entry["prompt"]],
+                    **kwargs,
+                )
+            arr = _normalize_audio(w2[0])
+            sr = sr2
+        results.append((entry, arr, sr))
+    return results
 
 
 def _detect_model_kind(ckpt: str, tts: Qwen3TTSModel) -> str:
@@ -537,46 +654,16 @@ Upload a previously saved voice file, then synthesize new text.
                             if not text or not text.strip():
                                 return None, "Target text is required (必须填写待合成文本)."
 
-                            path = getattr(file_obj, "name", None) or getattr(file_obj, "path", None) or str(file_obj)
-                            payload = torch.load(path, map_location="cpu", weights_only=True)
-                            if not isinstance(payload, dict) or "items" not in payload:
-                                return None, "Invalid file format (文件格式不正确)."
-
-                            items_raw = payload["items"]
-                            if not isinstance(items_raw, list) or len(items_raw) == 0:
-                                return None, "Empty voice items (音色为空)."
-
-                            items: List[VoiceClonePromptItem] = []
-                            for d in items_raw:
-                                if not isinstance(d, dict):
-                                    return None, "Invalid item format in file (文件内部格式错误)."
-                                ref_code = d.get("ref_code", None)
-                                if ref_code is not None and not torch.is_tensor(ref_code):
-                                    ref_code = torch.tensor(ref_code)
-                                ref_spk = d.get("ref_spk_embedding", None)
-                                if ref_spk is None:
-                                    return None, "Missing ref_spk_embedding (缺少说话人向量)."
-                                if not torch.is_tensor(ref_spk):
-                                    ref_spk = torch.tensor(ref_spk)
-
-                                items.append(
-                                    VoiceClonePromptItem(
-                                        ref_code=ref_code,
-                                        ref_spk_embedding=ref_spk,
-                                        x_vector_only_mode=bool(d.get("x_vector_only_mode", False)),
-                                        icl_mode=bool(d.get("icl_mode", not bool(d.get("x_vector_only_mode", False)))),
-                                        ref_text=d.get("ref_text", None),
-                                    )
-                                )
-
+                            items = _load_prompt_items(file_obj)
                             language = lang_map.get(lang_disp, "Auto")
                             kwargs = _gen_common_kwargs()
-                            wavs, sr = tts.generate_voice_clone(
-                                text=text.strip(),
-                                language=language,
-                                voice_clone_prompt=items,
-                                **kwargs,
-                            )
+                            with torch.inference_mode():
+                                wavs, sr = tts.generate_voice_clone(
+                                    text=text.strip(),
+                                    language=language,
+                                    voice_clone_prompt=items,
+                                    **kwargs,
+                                )
                             return _wav_to_gradio_audio(wavs[0], sr), "Finished. (生成完成)"
                         except Exception as e:
                             return None, (
@@ -585,10 +672,72 @@ Upload a previously saved voice file, then synthesize new text.
                                 f"{type(e).__name__}: {e}"
                             )
 
+                    def load_prompt_and_gen_batch(file_objs, items_json: str):
+                        try:
+                            if not file_objs:
+                                return None, "Prompt files are required (必须上传音色文件列表)."
+                            if not items_json or not items_json.strip():
+                                return None, "Items JSON is required (必须填写批量合成清单)."
+                            raw_items = json.loads(items_json)
+                            if not isinstance(raw_items, list) or not raw_items:
+                                return None, "Items JSON must be a non-empty array (批量清单必须是非空数组)."
+                            prompt_bank = [_load_prompt_items(f)[0] for f in file_objs]
+                            entries: List[Dict[str, Any]] = []
+                            for idx, item in enumerate(raw_items):
+                                if not isinstance(item, dict):
+                                    return None, f"Invalid item at index {idx}."
+                                p_idx = item.get("promptIndex")
+                                if not isinstance(p_idx, int) or p_idx < 0 or p_idx >= len(prompt_bank):
+                                    return None, f"Invalid promptIndex {p_idx} at index {idx}."
+                                text = (item.get("text") or "").strip()
+                                if not text:
+                                    return None, f"Empty text at index {idx}."
+                                lang_raw = (item.get("language") or "Auto").strip()
+                                language = lang_map.get(lang_raw, lang_raw)
+                                entries.append({
+                                    "index": idx,
+                                    "text": text,
+                                    "language": language,
+                                    "prompt": prompt_bank[p_idx],
+                                    "est_sec": _estimate_seconds(text, language),
+                                })
+
+                            device = getattr(tts.model, "device", None)
+                            kwargs = _gen_common_kwargs()
+                            out_paths: List[Optional[str]] = [None] * len(entries)
+                            for group in _group_batch_entries(entries, device):
+                                for entry, arr, sr in _generate_batch_safe(tts, group, kwargs):
+                                    fd, wav_path = tempfile.mkstemp(prefix="qwen_batch_", suffix=".wav")
+                                    os.close(fd)
+                                    sf.write(wav_path, arr, sr, format="WAV", subtype="PCM_16")
+                                    out_paths[entry["index"]] = wav_path
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            return out_paths, f"Finished ({len(out_paths)} items)."
+                        except Exception as e:
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                            return None, f"Batch synthesis failed: {type(e).__name__}: {e}"
+
                     save_btn.click(save_prompt, inputs=[ref_audio_s, ref_text_s, xvec_only_s], outputs=[prompt_file_out, err2])
                     gen_btn2.click(load_prompt_and_gen, inputs=[prompt_file_in, text_in2, lang_in2], outputs=[audio_out2, err2])
                     if timeline_enabled:
                         timeline_ui.bind_export(audio_out2, text_in2, lang_in2)
+
+                    with gr.Accordion("Batch Synthesis API (批量合成接口)", open=False):
+                        batch_prompts_in = gr.File(label="Prompt Files (音色文件列表)", file_count="multiple")
+                        batch_items_in = gr.Textbox(label="Items JSON (批量清单 JSON)", lines=3)
+                        batch_btn = gr.Button("Generate Batch (批量生成)")
+                        batch_audio_out = gr.File(label="Output WAV Files (批量输出音频)", file_count="multiple")
+                        batch_err = gr.Textbox(label="Batch Status (批量状态)", lines=2)
+                        batch_btn.click(
+                            load_prompt_and_gen_batch,
+                            inputs=[batch_prompts_in, batch_items_in],
+                            outputs=[batch_audio_out, batch_err],
+                            api_name="load_prompt_and_gen_batch",
+                            concurrency_limit=1,
+                            concurrency_id="qwen-batch-gpu",
+                        )
 
                 if timeline_enabled:
                     timeline_ui.standalone()
@@ -615,7 +764,7 @@ def main(argv=None) -> int:
     ckpt = _resolve_checkpoint(args)
 
     dtype = _dtype_from_str(args.dtype)
-    attn_impl = "flash_attention_2" if args.flash_attn else None
+    attn_impl = "flash_attention_2" if args.flash_attn else "sdpa"
 
     tts = Qwen3TTSModel.from_pretrained(
         ckpt,
