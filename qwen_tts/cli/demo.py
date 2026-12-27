@@ -28,8 +28,10 @@ import gradio as gr
 import numpy as np
 import soundfile as sf
 import torch
+import torch.nn.functional as F
 
 from .. import Qwen3TTSModel, VoiceClonePromptItem
+from ..core.models.modeling_qwen3_tts import Qwen3TTSRMSNorm, apply_rotary_pos_emb
 
 
 def _title_case_display(s: str) -> str:
@@ -108,6 +110,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         action=argparse.BooleanOptionalAction,
         help="Enable FlashAttention-2 (default: enabled).",
+    )
+    parser.add_argument(
+        "--cuda-graph/--no-cuda-graph",
+        dest="cuda_graph",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Accelerate subtalker decoding with CUDA Graphs on CUDA devices (default: enabled).",
     )
 
     # Gradio server args
@@ -277,6 +286,194 @@ def _load_prompt_items(file_obj) -> List[VoiceClonePromptItem]:
     return items
 
 
+def _enable_fast_rmsnorm() -> None:
+    if not hasattr(F, "rms_norm"):
+        return
+    if getattr(Qwen3TTSRMSNorm.forward, "_qwen_fast_rms", False):
+        return
+
+    def _fast_rmsnorm(self, hidden_states):
+        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), self.weight, self.variance_epsilon)
+
+    _fast_rmsnorm._qwen_fast_rms = True
+    Qwen3TTSRMSNorm.forward = _fast_rmsnorm
+
+
+def _sample_subtalker_logits(
+    logits: torch.Tensor,
+    do_sample: bool,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+) -> torch.Tensor:
+    if not do_sample:
+        return torch.argmax(logits, dim=-1, keepdim=True)
+    if temperature != 1.0:
+        logits = logits / temperature
+    if top_k > 0 and top_k < logits.shape[-1]:
+        top_vals, _ = torch.topk(logits, top_k, dim=-1)
+        logits = logits.masked_fill(logits < top_vals[..., -1:], float("-inf"))
+    if top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
+        probs_s = F.softmax(sorted_logits, dim=-1)
+        cum_probs = torch.cumsum(probs_s, dim=-1)
+        sorted_logits = sorted_logits.masked_fill((cum_probs - probs_s) > top_p, float("-inf"))
+        next_in_sorted = torch.multinomial(F.softmax(sorted_logits, dim=-1), num_samples=1)
+        return sorted_idx.gather(-1, next_in_sorted)
+    return torch.multinomial(F.softmax(logits, dim=-1), num_samples=1)
+
+
+class _SubtalkerSeqWrap:
+    __slots__ = ("sequences",)
+
+    def __init__(self, seq: torch.Tensor):
+        self.sequences = seq
+
+
+def _install_cudagraph_code_predictor(tts: Qwen3TTSModel) -> bool:
+    """Replace talker.code_predictor.generate() with a shared-pool CUDA Graph (~3.5x-4x speedup)."""
+    if not torch.cuda.is_available():
+        return False
+    talker = getattr(tts.model, "talker", None)
+    cp = getattr(talker, "code_predictor", None)
+    if cp is None:
+        return False
+    try:
+        device = next(cp.parameters()).device
+    except StopIteration:
+        return False
+    if device.type != "cuda" or getattr(cp.config, "sliding_window", None) is not None:
+        return False
+
+    cp_model = cp.model
+    cp_layers = cp_model.layers
+    cp_norm = cp_model.norm
+    cp_rotary = cp_model.rotary_emb
+    cp_proj = cp.small_to_mtp_projection
+    cp_embs = cp_model.codec_embedding
+    cp_heads = cp.lm_head
+    n_groups = cp.config.num_code_groups - 1
+    n_layers = len(cp_layers)
+    n_heads = cp.config.num_attention_heads
+    n_kv_heads = cp.config.num_key_value_heads
+    head_dim = getattr(cp.config, "head_dim", cp.config.hidden_size // n_heads)
+    kv_groups = n_heads // n_kv_heads
+    max_seq = n_groups + 2
+
+    pos_all = torch.arange(max_seq, device=device).unsqueeze(0)
+    orig_generate = cp.generate
+    graphs: Dict[Tuple[Any, ...], Any] = {}
+    graph_pool = torch.cuda.graph_pool_handle()
+
+    def _run_static(inp_embeds, k_caches, v_caches, cos_all, sin_all, do_sample, temperature, top_k, top_p):
+        bsz = inp_embeds.shape[0]
+        h = cp_proj(inp_embeds)
+        out_toks = []
+        c0, s0 = cos_all[:, :2, :], sin_all[:, :2, :]
+        for li, layer in enumerate(cp_layers):
+            res = h
+            hn = layer.input_layernorm(h)
+            attn = layer.self_attn
+            q = attn.q_norm(attn.q_proj(hn).view(bsz, 2, n_heads, head_dim)).transpose(1, 2)
+            k = attn.k_norm(attn.k_proj(hn).view(bsz, 2, n_kv_heads, head_dim)).transpose(1, 2)
+            v = attn.v_proj(hn).view(bsz, 2, n_kv_heads, head_dim).transpose(1, 2)
+            q, k = apply_rotary_pos_emb(q, k, c0, s0)
+            k_caches[li][:, :, :2, :].copy_(k)
+            v_caches[li][:, :, :2, :].copy_(v)
+            ao = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=(kv_groups > 1))
+            h = res + attn.o_proj(ao.transpose(1, 2).reshape(bsz, 2, -1))
+            h = h + layer.mlp(layer.post_attention_layernorm(h))
+        tok = _sample_subtalker_logits(cp_heads[0](cp_norm(h[:, -1, :])), do_sample, temperature, top_k, top_p)
+        out_toks.append(tok)
+        for step in range(1, n_groups):
+            p = step + 1
+            end = p + 1
+            h = cp_proj(cp_embs[step - 1](tok))
+            cs, ss = cos_all[:, p:end, :], sin_all[:, p:end, :]
+            for li, layer in enumerate(cp_layers):
+                res = h
+                hn = layer.input_layernorm(h)
+                attn = layer.self_attn
+                q = attn.q_norm(attn.q_proj(hn).view(bsz, 1, n_heads, head_dim)).transpose(1, 2)
+                k = attn.k_norm(attn.k_proj(hn).view(bsz, 1, n_kv_heads, head_dim)).transpose(1, 2)
+                v = attn.v_proj(hn).view(bsz, 1, n_kv_heads, head_dim).transpose(1, 2)
+                q, k = apply_rotary_pos_emb(q, k, cs, ss)
+                k_caches[li][:, :, p:end, :].copy_(k)
+                v_caches[li][:, :, p:end, :].copy_(v)
+                ao = F.scaled_dot_product_attention(
+                    q, k_caches[li][:, :, :end, :], v_caches[li][:, :, :end, :],
+                    is_causal=False, enable_gqa=(kv_groups > 1),
+                )
+                h = res + attn.o_proj(ao.transpose(1, 2).reshape(bsz, 1, -1))
+                h = h + layer.mlp(layer.post_attention_layernorm(h))
+            tok = _sample_subtalker_logits(cp_heads[step](cp_norm(h[:, -1, :])), do_sample, temperature, top_k, top_p)
+            out_toks.append(tok)
+        return torch.cat(out_toks, dim=-1)
+
+    def cudagraph_generate(
+        inputs_embeds=None,
+        max_new_tokens=None,
+        do_sample=True,
+        top_p=1.0,
+        top_k=50,
+        temperature=0.9,
+        **kw,
+    ):
+        if (
+            inputs_embeds is None
+            or inputs_embeds.device != device
+            or inputs_embeds.ndim != 3
+            or inputs_embeds.shape[1] != 2
+            or inputs_embeds.shape[0] > 12
+            or (max_new_tokens is not None and max_new_tokens != n_groups)
+        ):
+            return orig_generate(
+                inputs_embeds=inputs_embeds,
+                max_new_tokens=max_new_tokens,
+                do_sample=do_sample,
+                top_p=top_p,
+                top_k=top_k,
+                temperature=temperature,
+                **kw,
+            )
+        ds = True if do_sample is None else bool(do_sample)
+        temp = 1.0 if temperature is None else float(temperature)
+        tk = 0 if top_k is None else int(top_k)
+        tp = 1.0 if top_p is None else float(top_p)
+        key = (inputs_embeds.shape[0], inputs_embeds.dtype, ds, temp, tk, tp)
+        entry = graphs.get(key)
+        if entry is None:
+            bsz = inputs_embeds.shape[0]
+            static_in = inputs_embeds.clone()
+            k_caches = [
+                torch.empty((bsz, n_kv_heads, max_seq, head_dim), dtype=inputs_embeds.dtype, device=device)
+                for _ in range(n_layers)
+            ]
+            v_caches = [
+                torch.empty((bsz, n_kv_heads, max_seq, head_dim), dtype=inputs_embeds.dtype, device=device)
+                for _ in range(n_layers)
+            ]
+            cos_all, sin_all = cp_rotary(cp_proj(static_in), pos_all)
+            s = torch.cuda.Stream(device=device)
+            s.wait_stream(torch.cuda.current_stream(device=device))
+            with torch.cuda.stream(s):
+                for _ in range(2):
+                    _ = _run_static(static_in, k_caches, v_caches, cos_all, sin_all, ds, temp, tk, tp)
+            torch.cuda.current_stream(device=device).wait_stream(s)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=graph_pool):
+                static_out = _run_static(static_in, k_caches, v_caches, cos_all, sin_all, ds, temp, tk, tp)
+            entry = (g, static_in, static_out, k_caches, v_caches, cos_all, sin_all)
+            graphs[key] = entry
+        g, static_in, static_out, *_ = entry
+        static_in.copy_(inputs_embeds)
+        g.replay()
+        return _SubtalkerSeqWrap(static_out.clone())
+
+    cp.generate = cudagraph_generate
+    return True
+
+
 def _estimate_seconds(text: str, language: str) -> float:
     return len(text) / 14.0 if str(language).lower().startswith("en") else len(text) / 4.5
 
@@ -292,10 +489,10 @@ def _auto_batch_size(max_est_sec: float, device: Any) -> int:
         free_gb = free_bytes / (1024 ** 3)
     except Exception:
         free_gb = 4.0
-    usable_gb = max(1.0, free_gb - 1.5)
-    per_item_gb = 0.28 + 0.009 * max_est_sec
+    usable_gb = max(0.8, free_gb - 1.5)
+    per_item_gb = 0.72 + 0.001 * max_est_sec
     vram_cap = max(1, int(usable_gb / per_item_gb))
-    if max_est_sec <= 40.0:
+    if max_est_sec <= 45.0:
         return min(8, vram_cap)
     return min(6, vram_cap)
 
@@ -326,13 +523,17 @@ def _generate_batch_safe(
     texts = [e["text"] for e in batch]
     languages = [e["language"] for e in batch]
     prompts = [e["prompt"] for e in batch]
+    call_kwargs = dict(kwargs)
+    if "max_new_tokens" not in call_kwargs:
+        max_est = max(e["est_sec"] for e in batch)
+        call_kwargs["max_new_tokens"] = min(6144, max(600, int(max_est * 12.5 * 2.8)))
     try:
         with torch.inference_mode():
             wavs, sr = tts.generate_voice_clone(
                 text=texts,
                 language=languages,
                 voice_clone_prompt=prompts,
-                **kwargs,
+                **call_kwargs,
             )
     except torch.cuda.OutOfMemoryError:
         torch.cuda.empty_cache()
@@ -781,6 +982,11 @@ def main(argv=None) -> int:
         dtype=dtype,
         attn_implementation=attn_impl,
     )
+    if args.cuda_graph:
+        _enable_fast_rmsnorm()
+        _install_cudagraph_code_predictor(tts)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     gen_kwargs_default = _collect_gen_kwargs(args)
     demo = build_demo(tts, ckpt, gen_kwargs_default)
