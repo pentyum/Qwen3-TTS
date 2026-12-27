@@ -711,8 +711,8 @@ Upload a previously saved voice file, then synthesize new text.
                                     os.close(fd)
                                     sf.write(wav_path, arr, sr, format="WAV", subtype="PCM_16")
                                     out_paths[entry["index"]] = wav_path
-                            if torch.cuda.is_available():
-                                torch.cuda.empty_cache()
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
                             return out_paths, f"Finished ({len(out_paths)} items)."
                         except Exception as e:
                             if torch.cuda.is_available():
@@ -765,6 +765,15 @@ def main(argv=None) -> int:
 
     dtype = _dtype_from_str(args.dtype)
     attn_impl = "flash_attention_2" if args.flash_attn else "sdpa"
+
+    # Prevent silent Windows WDDM shared-memory paging during GPU batching; OOM auto-split handles caps cleanly.
+    if os.name == "nt" and torch.cuda.is_available():
+        try:
+            dev = torch.device(args.device)
+            if dev.type == "cuda":
+                torch.cuda.set_per_process_memory_fraction(0.86, dev.index or 0)
+        except Exception:
+            pass
 
     tts = Qwen3TTSModel.from_pretrained(
         ckpt,
